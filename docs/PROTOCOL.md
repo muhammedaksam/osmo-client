@@ -821,9 +821,11 @@ with older-generation session, mode, zoom and media details:
 - **BLE**: advertises `0x0087` (`DJIPocket-XXXXXX`). Uses the same `FFF4`/`FFF5` pairing (`07/45`) and SoftAP
   credential reads (`07/07`, `07/0E`) on receiver `0x07` as newer models, with short post-subscribe settle
   delays. Receiver `0x1B` (the Do-It-All Handle, `00/01` version `"ion,wms211,-0.00.29.94,202"`) is addressed
-  for UDP `07/07` presence, TCP 6001 `07/45` auth, and BLE `07/39 [00]` (replies 1-byte `00`). Battery pushes
-  arrive as `05/06` over both BLE and UDP (`percent` at byte 25, `voltage` mV u16 at 12, `current` mA i16 at
-  14, `temp` 0.1 °C i16 at 23).
+  for UDP `07/07` presence, TCP 6001 `07/45` auth, and BLE `07/39 [00]` / `07/48 [00|01]` (all reply 1-byte
+  `00`; `0x07` does not reply to `07/39` or `07/48`). Battery pushes arrive as 40-byte `05/06` frames from
+  `0x04` over both BLE and UDP (`percent` u8 at byte 0 and 3, `voltage` mV u16 at 1, charging `current` mA i16
+  at 5, `temp` whole °C u8 at 32, active-charging flag u8 at 39: `01` while charging below 100%, `00` on
+  battery or at 100% / 99% cutoff).
 - **UDP 9004 session**: no TCP 7001 poke. Link packets (`HANDSHAKE` and `ACK`) use `seq = 0`, `HANDSHAKE`
   repeats every 0.5 s, and `DATA` routing chains from the camera's last acknowledged cursor with `counter`
   starting at `1`. Send startup/presence commands (`00/2B [04 00]` → `0xF0`, `03/DA [05 FF FF FF FF]` →
@@ -858,14 +860,19 @@ with older-generation session, mode, zoom and media details:
   (Selfie Flip) answers `E3`.
 - **Gimbal, ActiveTrack and zoom**: `04/05` attitude is 45 bytes with the same pan/tilt/mode offsets and
   `@24..@39` `(x, w, y, z)` unit quaternion as the Pocket 3, except yaw is offset 180° (`0°` faces you,
-  `±180°` faces away); `04/27` pushes the same 5-byte facing flag (`@2 & 0x40` = facing you, toggled only by
-  `04/4C FE 09`). Gimbal modes use `04/4C [02 00]` (follow / tilt locked), `[01 00]` (FPV), and `[00 00]`
-  (direction lock); when already in that base mode `04/4C` replies `0x06`, after which `04/50 [00 04 01 00|01]`
-  still switches between follow and tilt locked. Pocket 2 accepts Pocket 3's `04/01` stick packet with its
-  tilt axis inverted (`< 1024` tilts up, `> 1024` tilts down), while pan stays unflipped in both facing
-  states (`> 1024` clockwise / increasing yaw, `< 1024` counter-clockwise; do not swap pan on `04/27` or
-  `±165°`). Mimo's native virtual joystick uses 8-byte `04/0C` (`<yaw_vel i16><roll_vel i16><pitch_vel i16>
-  81 00`, ±300; positive pitch tilts up, positive yaw increases pan). ActiveTrack starts with 21-byte `02/A6` (`01 01 00 02 <id>` +
+  `±180°` faces away); in FPV (`mode = 1`), `atan2(g.z, -g.y)` on `@24..@39` matches `-i16@2 / 10` within
+  ~0.1° (clockwise roll positive). `04/27` pushes the same 5-byte facing flag (`@2 & 0x40` = facing you,
+  toggled only by `04/4C FE 09`). Gimbal modes use `04/4C [02 00]` (follow / tilt locked), `[01 00]` (FPV),
+  and `[00 00]` (direction lock); when already in that base mode `04/4C` replies `0x06`, after which
+  `04/50 [00 04 01 00|01]` still switches between follow and tilt locked. Pocket 2 accepts Pocket 3's `04/01`
+  stick packet with its tilt axis inverted (`< 1024` tilts up, `> 1024` tilts down), while pan stays unflipped
+  in both facing states (`> 1024` clockwise / increasing yaw, `< 1024` counter-clockwise; do not swap pan on
+  `04/27` or `±165°`). Mimo's native virtual joystick uses 8-byte `04/0C` (`<yaw_vel i16><roll_vel i16>
+  <pitch_vel i16> 81 00`, ±300; positive pitch tilts up, positive yaw increases pan). Timed angle moves
+  (`04/14`, 8 bytes `<yaw i16><roll i16><pitch i16><mode u8><dur_0.1s u8>`) execute in `mode = 0x05` (replies
+  `00` with flags `0x40`) with both axes offset 180° from Pocket 4 Pro (`yaw = wrap180(yaw_0405 + 180°)`,
+  `pitch = -world_tilt`: `0°` horizon, `+15°` down, `-15°` up), and stop mid-move with `mode = 0x04`
+  (`00 00 00 00 00 00 04 01`). ActiveTrack starts with 21-byte `02/A6` (`01 01 00 02 <id>` +
   `<cx, cy, w, h: 4×f32>`), stops with 21 zero bytes, polls status via `02/A5 [00]`, and pushes the live box
   in 23-byte `02/89` (`01 00 00 00 00 a0 41` + `4×f32`). Zoom uses `02/34` → `0x01`: `08 00 00 <speed 1..9>
   <01 in, 00 out>` at ~20 Hz while moving, `08 00 00 00 00` to stop, and `09 00 00 00 00` to query current zoom
@@ -874,7 +881,9 @@ with older-generation session, mode, zoom and media details:
   `02/10 [00|01]`). Connect TCP `192.168.2.1:6001`, send `02→1B 07/45 [00 00 00 00]`, and keep it alive with
   a single `0x00` byte every second. Media commands (`00/26`) still go over UDP `9004`; `00/27` chunks stream
   back as raw DUML frames over TCP `6001`:
-  - **List**: same `00/26` `list_payload`; `00/27` type `0x01` returns `<count u32><total_len u32>` followed
+  - **List**: same `00/26` `list_payload` (`cursor = 1` for page 1; subsequent pages must pass the last
+    returned file's 32-bit `handle` — strictly exclusive with zero overlap, ending with an 8-byte `count = 0`
+    manifest; ordinal cursors return no chunks). `00/27` type `0x01` returns `<count u32><total_len u32>` followed
     by `count` fixed-size entries (67 bytes for request flag `0x0d`, 63 bytes for flag `0x00`; `e[17]` holds the
     trailing metadata length): `mtime u32`, `size u32`, `handle u32` = `folder<<16 | index`, `duration u16`,
     `fps u8`, `res u8`, `type u8` (`0x00` `.JPG` photo, `0x01` `.DNG` RAW photo, `0x03` `.MP4` video, `0x04`
@@ -883,4 +892,6 @@ with older-generation session, mode, zoom and media details:
     00 00`.
   - **Files, thumbnails and `.LRF` proxies**: request with `00/26` `4a 20 30 10 <counter u32> 00 00 <handle u32> 01 00 <type u8> 00 <offset u32> <length u32> 00×22` (`type`: `0x00` full `.MP4`/`.JPG`/`.DNG`, `0x01` compact grid thumbnail, `0x02` HD JPEG thumbnail, `0x12` `.LRF` proxy; panorama components use `00 00 00 <sub_index 1..N>` in bytes 14..17; supports arbitrary byte ranges). Data arrives as `00/27` type `0x21` chunks (`seq = 0` starts with a 13-byte header; `wlen & 0x1000` marks the last chunk). Acknowledge with `00/26` sub `0x24`, or abort with `4a 02 0f 10 <counter u32> 00 00 <seq u32> 00`. Slice large transfers (e.g. 1 MB) so 16-bit chunk `seq` never wraps.
   - **Favourite and delete**: `02/BF` uses byte 1 for On/Off (`01 <01|00> <handle u32> <counter u32> 00 01 00 00 00`, reply `00 00`) and updates manifest byte 23 (photo) or 24 (video). Delete (`00/28`) requires media mode `02/10 [07]` (returns `E4` outside media mode) and omits Nano/Pocket 3's trailing `01 01 00 00` (`1 + 4*N + 9` bytes: `<N u8> <handles u32[]> <counter u32> 00 <N u32>`, reply `00 00`; Nano/Pocket 3's 18-byte single-file payload returns `E1`).
-- **USB-C**: enumerates as a single-interface USB Mass Storage device (`VID 0x070A`, `PID 0x4026`, class `08/06/50`) with no UVC webcam or control interface.
+- **USB-C**: enumerates identically both through the Do-It-All Handle and directly on the bare Pocket 2 body
+  as a single-interface USB Mass Storage device (`VID 0x070A`, `PID 0x4026`, class `08/06/50`) with no UVC
+  webcam or control interface.

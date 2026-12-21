@@ -665,7 +665,10 @@ class App:
                     self.media["files"] = list(files.values())   # show progress while paging
                     if len(page) < media.PAGE_SIZE or not new:
                         break
-                    cursor += len(page)            # pages overlap by one file; duplicates are skipped
+                    if self.pocket_model() == cam.POCKET2 and page[-1].get("handle") is not None:
+                        cursor = page[-1]["handle"]  # Pocket 2 paginates strictly after the last handle
+                    else:
+                        cursor += len(page)          # pages overlap by one file; duplicates are skipped
             result = sorted(files.values(), key=lambda f: (media.capture_time(f["name"]) or f["date"] or "", f["name"]),
                             reverse=True)
             for f in result:
