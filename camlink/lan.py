@@ -16,7 +16,7 @@ import time
 from collections.abc import Callable
 
 from .datalink import DUMP_DIR, Datalink, poke
-from .protocol import ADDR_WIFI, CAMERA_HOST, DATALINK_PORT, POKE_PORT
+from .protocol import ADDR_POCKET2_WIFI, ADDR_WIFI, CAMERA_HOST, DATALINK_PORT, POCKET2_TCP_PORT, POKE_PORT
 from .util import log
 from .wifi import local_ip_towards
 
@@ -65,7 +65,7 @@ def candidates(address: str, own: list[str], port: int = POKE_PORT, timeout: flo
     return hits
 
 
-def identify(host: str, port: int = DATALINK_PORT, timeout: float = 8.0) -> str | None:
+def identify(host: str, port: int = DATALINK_PORT, timeout: float = 8.0, pocket2: bool = False) -> str | None:
     """Open a short datalink session with `host` and ask its identity: the name of the camera's own access
     point (as read over BLE when it was paired). None when it doesn't answer like a camera."""
     names: list[str] = []
@@ -82,18 +82,21 @@ def identify(host: str, port: int = DATALINK_PORT, timeout: float = 8.0) -> str 
         except (RuntimeError, OSError):              # no handshake: not a camera (or not answering)
             pass
 
-    poke(host)
+    if not pocket2:
+        poke(host)
     # handshake only: no registration and no live view request, which would restart the encoder of a
     # camera that is already streaming to this computer
-    link = Datalink(host=host, port=port, on_message=on_message, start_live_view=False)
+    link = Datalink(host=host, port=port, on_message=on_message,
+                    liveview="pocket2" if pocket2 else "nano", start_live_view=False)
     thread = threading.Thread(target=run, daemon=True, name="lan-identify")
     thread.start()
     deadline = time.monotonic() + timeout
+    wifi_addr = ADDR_POCKET2_WIFI if pocket2 else ADDR_WIFI
     try:
         while time.monotonic() < deadline and not answered.is_set() and not link.stopped.is_set():
             if link.ready.is_set():                  # the session is up: ask (again every second)
                 try:
-                    link.send(0x07, 0x07, b"", ADDR_WIFI)
+                    link.send(0x07, 0x07, b"", wifi_addr)
                 except OSError:
                     break
             answered.wait(1.0)
@@ -107,7 +110,8 @@ def identify(host: str, port: int = DATALINK_PORT, timeout: float = 8.0) -> str 
 
 def find_camera(identity: str, hint: str | None = None, port: int = DATALINK_PORT,
                 skip: set[str] | frozenset[str] = frozenset(),
-                keep_going: Callable[[], bool] = lambda: True) -> str | None:
+                keep_going: Callable[[], bool] = lambda: True,
+                pocket2: bool = False) -> str | None:
     """Address of the camera whose identity is `identity` on the local networks, or None. `hint` (where it
     was last time) is tried first; then each local network, the most likely first, its hosts asked all at
     once. Addresses in `skip` (cameras this computer is already streaming from) are left alone, and so is
@@ -116,11 +120,12 @@ def find_camera(identity: str, hint: str | None = None, port: int = DATALINK_POR
     Gives up between networks once `keep_going()` is false."""
     own = local_addresses()
     tried: set[str] = set(skip)
+    probe_port = POCKET2_TCP_PORT if pocket2 else POKE_PORT
 
     def check(hosts: list[str]) -> str | None:
         tried.update(hosts)
         with concurrent.futures.ThreadPoolExecutor(len(hosts)) as pool:
-            names = list(pool.map(lambda h: identify(h, port) if keep_going() else None, hosts))
+            names = list(pool.map(lambda h: identify(h, port, pocket2=pocket2) if keep_going() else None, hosts))
         if not keep_going():
             return None
         for host, name in zip(hosts, names):
@@ -131,12 +136,12 @@ def find_camera(identity: str, hint: str | None = None, port: int = DATALINK_POR
         return None
 
     if hint and hint != CAMERA_HOST and hint not in own and hint not in tried:
-        if _open(hint, POKE_PORT, 0.8) and check([hint]):
+        if _open(hint, probe_port, 0.8) and check([hint]):
             return hint
     for address in own:
         if not keep_going():
             return None
-        hosts = candidates(address, own)
+        hosts = candidates(address, own, port=probe_port)
         if CAMERA_HOST in hosts:
             log(f"{CAMERA_HOST} is a camera's own access point, not the shared network")
         hosts = [h for h in hosts if h != CAMERA_HOST and h not in tried]

@@ -23,7 +23,8 @@ from bleak import BleakClient, BleakScanner
 
 from . import models
 from .duml import FLAG_REQUEST, FrameReader, Message
-from .protocol import ADDR_APP, ADDR_SESSION, ADDR_WAKE, ADDR_WIFI, APP_INFO_REPLY, pairing_message
+from .protocol import (ADDR_APP, ADDR_POCKET2_WIFI, ADDR_SESSION, ADDR_WAKE, ADDR_WIFI, APP_INFO_REPLY,
+                       pairing_message)
 from .util import log
 
 CHAR_CONTROL = "0000fff4-0000-1000-8000-00805f9b34fb"
@@ -38,7 +39,7 @@ ASK_PASSWORD = Message(ADDR_APP, ADDR_WIFI, 0x800E, FLAG_REQUEST, 0x07, 0x0E)
 # Wi-Fi role (station mode). Role read: 00 00 = own access point, 00 01 = station; the Osmo Nano has no
 # role read (E0). Role set: [01] station, [00] back to its own access point.
 ROLE_GET, ROLE_SET, NETWORK_JOIN = 0x39, 0x48, 0x47
-JOINED = (b"\x00\x00", b"\x00\x00\x00")       # network join replies that mean success
+JOINED = (b"\x00", b"\x00\x00", b"\x00\x00\x00")  # network join replies that mean success (Pocket 2: 1-byte 00)
 JOIN_RETRY = b"\x01\xff"                       # refused for now: seen first on WPA3 networks, retried
 
 
@@ -324,6 +325,9 @@ class BleLink:
         finally:
             self._waiting.pop((cmd_set, cmd_id), None)
 
+    def _wifi_receiver(self) -> int:
+        return ADDR_POCKET2_WIFI if (self.advert or {}).get("model_id") == models.POCKET2 else ADDR_WIFI
+
     async def join_network(self, ssid: str, password: str,
                            progress: Callable[[str], None] | None = None) -> bool:
         """Have the camera leave its own access point and join `ssid` as a station. True when it confirmed
@@ -334,22 +338,24 @@ class BleLink:
         raw_ssid, raw_password = ssid.encode("utf-8"), password.encode("utf-8")
         if not raw_ssid or len(raw_ssid) > 32 or len(raw_password) > 63:
             raise ValueError("network name up to 32 bytes and password up to 63")
+        receiver = self._wifi_receiver()
         # both can take the camera 5-6 s to answer (seen on the Osmo Pocket 3 and the Nano)
-        role = await self.request(0x07, ROLE_GET, b"\x00", timeout=10)
+        role = await self.request(0x07, ROLE_GET, b"\x00", receiver=receiver, timeout=10)
         if role != b"\x00\x01":                           # not a station yet
-            reply = await self.request(0x07, ROLE_SET, b"\x01", timeout=15)
+            reply = await self.request(0x07, ROLE_SET, b"\x01", receiver=receiver, timeout=15)
             if reply not in (b"\x00", b"\x00\x00"):
                 raise RuntimeError("The camera did not switch to joining other networks"
                                    + (f" (it answered {reply.hex()})" if reply else ""))
-            log("Camera switched to station mode; joining the network in 10 s")
-            say("Getting the camera ready (10 s)")
-            await asyncio.sleep(10)                      # the camera needs a moment before it can join
+            wait = 3 if receiver == ADDR_POCKET2_WIFI else 10
+            log(f"Camera switched to station mode; joining the network in {wait} s")
+            say(f"Getting the camera ready ({wait} s)")
+            await asyncio.sleep(wait)                     # the camera needs a moment before it can join
         payload = bytes((len(raw_ssid),)) + raw_ssid + bytes((len(raw_password),)) + raw_password
         failed = ""
         for attempt in range(1, 4):
             say(f"Attempt {attempt} of 3"
                 + (f" (the last one failed: the camera answered {failed})" if failed else ""))
-            reply = await self.request(0x07, NETWORK_JOIN, payload, timeout=45)
+            reply = await self.request(0x07, NETWORK_JOIN, payload, receiver=receiver, timeout=45)
             if reply in JOINED:
                 log(f"Camera joined {ssid}")
                 return True
@@ -369,7 +375,7 @@ class BleLink:
 
     async def use_own_wifi(self) -> bool:
         """Back to the camera's own access point (after join_network)."""
-        reply = await self.request(0x07, ROLE_SET, b"\x00")
+        reply = await self.request(0x07, ROLE_SET, b"\x00", receiver=self._wifi_receiver())
         return reply in (b"\x00", b"\x00\x00")
 
     async def close(self) -> None:

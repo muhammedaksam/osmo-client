@@ -818,14 +818,17 @@ Verified against a real Osmo Pocket 2 (`0x0087`, BLE name `DJIPocket-XXXXXX`) wi
 attached (required for BLE and Wi-Fi). It uses the same DUML framing and UDP 9004 datalink as newer models,
 with older-generation session, mode, zoom and media details:
 
-- **BLE**: advertises `0x0087` (`DJIPocket-XXXXXX`). Uses the same `FFF4`/`FFF5` pairing (`07/45`) and SoftAP
-  credential reads (`07/07`, `07/0E`) on receiver `0x07` as newer models, with short post-subscribe settle
-  delays. Receiver `0x1B` (the Do-It-All Handle, `00/01` version `"ion,wms211,-0.00.29.94,202"`) is addressed
-  for UDP `07/07` presence, TCP 6001 `07/45` auth, and BLE `07/39 [00]` / `07/48 [00|01]` (all reply 1-byte
-  `00`; `0x07` does not reply to `07/39` or `07/48`). Battery pushes arrive as 40-byte `05/06` frames from
-  `0x04` over both BLE and UDP (`percent` u8 at byte 0 and 3, `voltage` mV u16 at 1, charging `current` mA i16
-  at 5, `temp` whole °C u8 at 32, active-charging flag u8 at 39: `01` while charging below 100%, `00` on
-  battery or at 100% / 99% cutoff).
+- **BLE and station mode**: advertises `0x0087` (`DJIPocket-XXXXXX`) only while powered on (zero BLE
+  advertisements while powered off: no remote wake from power-off). Uses the same `FFF4`/`FFF5` pairing
+  (`07/45`) and SoftAP credential reads (`07/07`, `07/0E`) on receiver `0x07` as newer models, with short
+  post-subscribe settle delays. Receiver `0x1B` (the Do-It-All Handle, `00/01` version
+  `"ion,wms211,-0.00.29.94,202"`) handles UDP `07/07` identity/presence, TCP 6001 `07/45` auth, and BLE
+  station mode (`07/39 [00]`, `07/48 [01|00]`, `07/47` join: 1-byte `00` on success, `FF` on join failure;
+  `0x07` does not reply to `07/39`/`07/48`/`07/47`). On a shared Wi-Fi network, discover the camera on TCP
+  `6001` (TCP `7001` is closed), identify it via UDP `9004` `07/07` → `0x1B`, and stream live view over UDP
+  `9004` normally. Battery pushes arrive as 40-byte `05/06` frames from `0x04` over both BLE and UDP
+  (`percent` u8 at byte 0 and 3, `voltage` mV u16 at 1, charging `current` mA i16 at 5, `temp` whole °C u8 at
+  32, active-charging flag u8 at 39: `01` while charging below 100%, `00` on battery or at 100% / 99% cutoff).
 - **UDP 9004 session**: no TCP 7001 poke. Link packets (`HANDSHAKE` and `ACK`) use `seq = 0`, `HANDSHAKE`
   repeats every 0.5 s, and `DATA` routing chains from the camera's last acknowledged cursor with `counter`
   starting at `1`. Send startup/presence commands (`00/2B [04 00]` → `0xF0`, `03/DA [05 FF FF FF FF]` →
